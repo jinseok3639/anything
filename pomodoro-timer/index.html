@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🍅 Pomodoro</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    height: 100%;
+    background: #ffffff;
+    font-family: "Helvetica Neue", "Segoe UI", Arial, sans-serif;
+    color: #333;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .app {
+    width: 300px;
+    height: 400px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 22px;
+  }
+
+  /* --- 원 + 중앙 텍스트 --- */
+  .clock {
+    position: relative;
+    width: 240px;
+    height: 240px;
+  }
+  .clock svg { display: block; width: 240px; height: 240px; }
+  .ring-bg   { fill: none; stroke: #e6e6e6; stroke-width: 12; }
+  .ring-fg   { fill: none; stroke: #ff5252; stroke-width: 12; stroke-linecap: round;
+               transition: stroke-dashoffset 0.2s linear; }
+  .marker    { fill: #ff5252; stroke: #ffffff; stroke-width: 3; }
+
+  .center {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+  .time { font-size: 52px; font-weight: 300; letter-spacing: 1px; font-variant-numeric: tabular-nums; }
+  .sets { margin-top: 6px; font-size: 15px; color: #b3b3b3; letter-spacing: 1px; }
+
+  .clock.done .time { animation: pulse 0.5s ease 3; }
+  @keyframes pulse { 50% { color: #ff5252; } }
+
+  /* --- 버튼 --- */
+  .buttons { display: flex; gap: 8px; }
+  .buttons button {
+    border: 1px solid #e0e0e0;
+    background: #fafafa;
+    color: #555;
+    border-radius: 20px;
+    padding: 8px 12px;
+    font-size: 13px;
+    cursor: pointer;
+    transition: all 0.15s;
+    min-width: 48px;
+  }
+  .buttons button:hover  { background: #ff5252; border-color: #ff5252; color: #fff; }
+  .buttons button:active { transform: scale(0.94); }
+
+  .reset {
+    border: none;
+    background: none;
+    color: #ccc;
+    font-size: 12px;
+    letter-spacing: 1px;
+    cursor: pointer;
+    padding: 2px 8px;
+  }
+  .reset:hover { color: #999; }
+</style>
+</head>
+<body>
+  <div class="app">
+    <div class="clock" id="clock">
+      <svg viewBox="0 0 240 240">
+        <circle class="ring-bg" cx="120" cy="120" r="100"></circle>
+        <circle class="ring-fg" id="ring" cx="120" cy="120" r="100"
+                transform="rotate(-90 120 120)"></circle>
+        <circle class="marker" id="marker" cx="120" cy="20" r="9" style="opacity:0"></circle>
+      </svg>
+      <div class="center">
+        <div class="time" id="time">00:00</div>
+        <div class="sets" id="sets">0 set</div>
+      </div>
+    </div>
+
+    <div class="buttons">
+      <button data-min="1">1분</button>
+      <button data-min="5">5분</button>
+      <button data-min="10">10분</button>
+      <button data-min="30">30분</button>
+    </div>
+
+    <button class="reset" id="reset">reset</button>
+  </div>
+
+<script>
+(() => {
+  "use strict";
+
+  const R = 100;
+  const CIRC = 2 * Math.PI * R;              // 원 둘레
+  const CX = 120, CY = 120;
+  const MAX_SEC = 60 * 60;                    // 링 기준 & 최대 설정 시간 = 60분
+
+  const el = {
+    clock:  document.getElementById("clock"),
+    ring:   document.getElementById("ring"),
+    marker: document.getElementById("marker"),
+    time:   document.getElementById("time"),
+    sets:   document.getElementById("sets"),
+    reset:  document.getElementById("reset"),
+  };
+  el.ring.style.strokeDasharray = CIRC;
+
+  // --- 상태 ---
+  let remaining = 0;   // 남은 시간(초, 소수 허용). 링 기준은 60분 고정
+  let running   = false;
+  let endTime   = 0;   // 타이머 종료 시각(ms) — 정확도 위해 타임스탬프 기반
+  let ticker    = null;
+
+  // 세션 스토리지: 새로고침엔 유지, 창 닫으면 사라짐
+  let sets = parseInt(sessionStorage.getItem("pomodoro_sets") || "0", 10);
+
+  // --- 렌더 ---
+  function fmt(sec) {
+    sec = Math.max(0, Math.ceil(sec));
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+  }
+
+  function render() {
+    el.time.textContent = fmt(remaining);
+    el.sets.textContent = sets + " set";
+
+    const frac = Math.max(0, Math.min(1, remaining / MAX_SEC));  // 60분 기준
+    el.ring.style.strokeDashoffset = CIRC * (1 - frac);
+
+    if (frac > 0) {
+      const ang = (-90 + frac * 360) * Math.PI / 180;
+      el.marker.setAttribute("cx", CX + R * Math.cos(ang));
+      el.marker.setAttribute("cy", CY + R * Math.sin(ang));
+      el.marker.style.opacity = 1;
+    } else {
+      el.marker.style.opacity = 0;
+    }
+  }
+
+  // --- 동작 ---
+  function addTime(sec) {
+    if (running) {
+      // 돌고 있으면: 낡은 remaining이 아니라 endTime에서 실시간으로 남은 시간을
+      // 다시 계산해 더한다. (= endTime += sec, 연타해도 오차 안 쌓임)
+      remaining = Math.min((endTime - Date.now()) / 1000 + sec, MAX_SEC);
+      endTime = Date.now() + remaining * 1000;
+      render();
+    } else {
+      // 안 돌고 있으면: 시간 더하고 바로 시작
+      remaining = Math.min(remaining + sec, MAX_SEC);
+      start();
+    }
+  }
+
+  function start() {
+    if (remaining <= 0 || running) return;
+    running = true;
+    endTime = Date.now() + remaining * 1000;
+    if (ticker) clearInterval(ticker);
+    ticker = setInterval(tick, 200);
+    render();
+  }
+
+  function pause() {
+    running = false;
+    if (ticker) { clearInterval(ticker); ticker = null; }
+  }
+
+  function tick() {
+    remaining = (endTime - Date.now()) / 1000;
+    if (remaining <= 0) {
+      remaining = 0;
+      finish();
+    }
+    render();
+  }
+
+  function finish() {
+    pause();
+    sets++;
+    sessionStorage.setItem("pomodoro_sets", String(sets));
+    beep();
+    el.clock.classList.add("done");
+    setTimeout(() => el.clock.classList.remove("done"), 1600);
+  }
+
+  function reset() {
+    pause();
+    remaining = 0;
+    render();
+  }
+
+  // --- 종료 알림음 (WebAudio, 파일 의존성 없음) ---
+  function beep() {
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const now = ctx.currentTime;
+      [0, 0.25, 0.5].forEach((t) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = 880;
+        gain.gain.setValueAtTime(0.0001, now + t);
+        gain.gain.exponentialRampToValueAtTime(0.3, now + t + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + t + 0.18);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(now + t);
+        osc.stop(now + t + 0.2);
+      });
+    } catch (e) { /* 오디오 차단 환경 무시 */ }
+  }
+
+  // --- 이벤트 ---
+  el.reset.addEventListener("click", reset);
+  document.querySelectorAll(".buttons button").forEach((b) => {
+    b.addEventListener("click", () => addTime(parseInt(b.dataset.min, 10) * 60));
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

@@ -25,6 +25,7 @@ claude master/
 | 폴더 | 설명 | 상태 |
 |------|------|------|
 | [`dino-game`](./dino-game/) | 크롬 오프라인 공룡 게임 클론 (HTML/Canvas, 의존성 0) | ✅ 완성 |
+| [`pomodoro-timer`](./pomodoro-timer/) | 뽀모도로 타이머 (회색 원 + 진행 링, set 카운트) | ✅ 완성 |
 
 > 새 프로젝트 만들 때마다 위 표에 한 줄씩 추가하기.
 
