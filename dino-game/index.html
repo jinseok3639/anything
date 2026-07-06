@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🦖 Dino Game</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: #f7f7f7;
+    font-family: "Courier New", Courier, monospace;
+    color: #535353;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  @media (prefers-color-scheme: dark) {
+    html, body { background: #1a1a1a; color: #cfcfcf; }
+    #game { background: #202020; border-color: #444; }
+    .hint { color: #888; }
+  }
+  h1 { font-size: 20px; margin-bottom: 12px; letter-spacing: 2px; }
+  #wrap { position: relative; }
+  #game {
+    background: #fff;
+    border: 2px solid #ccc;
+    border-radius: 8px;
+    display: block;
+    max-width: 100%;
+    touch-action: manipulation;
+  }
+  .hint {
+    margin-top: 12px;
+    font-size: 13px;
+    color: #999;
+    text-align: center;
+    line-height: 1.6;
+  }
+  kbd {
+    background: #eee;
+    border: 1px solid #bbb;
+    border-bottom-width: 2px;
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 12px;
+    color: #333;
+  }
+</style>
+</head>
+<body>
+  <h1>🦖 CHROME DINO</h1>
+  <div id="wrap">
+    <canvas id="game" width="800" height="300"></canvas>
+  </div>
+  <p class="hint">
+    <kbd>Space</kbd> / <kbd>↑</kbd> 점프 &nbsp;·&nbsp; <kbd>↓</kbd> 숙이기 &nbsp;·&nbsp; 화면 터치도 가능<br>
+    게임오버 후 아무 키나 눌러 재시작
+  </p>
+
+<script>
+(() => {
+  "use strict";
+
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width, H = canvas.height;
+  const GROUND_Y = H - 40;          // 지면 y 좌표
+  const GRAVITY = 0.7;
+  const JUMP_V = -13;         // 점프 시작 속도 (최대 점프 잠재력)
+  const DROP_VELOCITY = -4;   // 키를 일찍 떼면 상승 속도를 이 값으로 깎음(낮은 점프)
+  const MIN_JUMP_HEIGHT = 58; // 이 높이까지는 점프 컷을 미룸 → 최소 점프로도 선인장(최대 50)은 넘음
+
+  // ---- 색상 (라이트/다크 대응) ----
+  const dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const COL = {
+    fg: dark ? "#cfcfcf" : "#535353",
+    ground: dark ? "#666" : "#acacac",
+    dim: dark ? "#555" : "#c9c9c9",
+  };
+
+  // ---- 게임 상태 ----
+  const STATE = { WAIT: "wait", RUN: "run", OVER: "over" };
+  let state = STATE.WAIT;
+  let speed, baseSpeed, score, best, spawnTimer, obstacles, clouds, frame;
+
+  best = parseInt(localStorage.getItem("dino_best") || "0", 10);
+
+  // ---- 공룡 ----
+  const dino = {
+    x: 60, y: 0, w: 44, h: 47,
+    vy: 0, onGround: true, ducking: false, legFrame: 0,
+    jumpStartY: 0, releasedJump: false,
+    reset() {
+      this.y = GROUND_Y - this.h;
+      this.vy = 0; this.onGround = true; this.ducking = false;
+      this.releasedJump = false;
+    },
+    get hitbox() {
+      // 숙였을 때는 낮고 넓게
+      if (this.ducking && this.onGround) {
+        return { x: this.x, y: GROUND_Y - 30, w: 59, h: 30 };
+      }
+      // 실제 그림보다 살짝 관대하게 (여백 6px)
+      return { x: this.x + 6, y: this.y + 4, w: this.w - 12, h: this.h - 6 };
+    },
+    jump() {
+      if (this.onGround) {
+        this.vy = JUMP_V;
+        this.onGround = false;
+        this.jumpStartY = this.y;   // 점프 시작 지점 기록
+        this.releasedJump = false;
+      }
+    },
+    endJump() {
+      // 키를 떼면 "컷하고 싶다"고 표시만 함. 실제 컷은 최소 높이 도달 후 적용.
+      this.releasedJump = true;
+    },
+    update() {
+      this.vy += GRAVITY;
+      this.y += this.vy;
+
+      // 점프 컷: 키를 뗐고, 최소 점프 높이를 넘었고, 아직 빠르게 상승 중이면 속도를 깎는다.
+      // → 최소 높이(선인장 크기)까지는 항상 보장되고, 그 이후부터 누른 시간이 높이를 결정.
+      const risen = this.jumpStartY - this.y;
+      if (this.releasedJump && risen >= MIN_JUMP_HEIGHT && this.vy < DROP_VELOCITY) {
+        this.vy = DROP_VELOCITY;
+        this.releasedJump = false;
+      }
+
+      if (this.y >= GROUND_Y - this.h) {
+        this.y = GROUND_Y - this.h;
+        this.vy = 0;
+        this.onGround = true;
+      }
+      if (frame % 6 === 0) this.legFrame ^= 1;
+    },
+    draw() {
+      ctx.fillStyle = COL.fg;
+      if (this.ducking && this.onGround) {
+        // 숙인 자세 (납작한 몸)
+        const y = GROUND_Y - 30;
+        ctx.fillRect(this.x, y + 8, 50, 20);        // 몸통
+        ctx.fillRect(this.x + 40, y, 19, 16);       // 머리
+        ctx.fillStyle = dark ? "#202020" : "#fff";
+        ctx.fillRect(this.x + 52, y + 4, 3, 3);     // 눈
+        // 다리
+        ctx.fillStyle = COL.fg;
+        if (this.legFrame) {
+          ctx.fillRect(this.x + 10, y + 28, 6, 6);
+          ctx.fillRect(this.x + 30, y + 28, 6, 6);
+        } else {
+          ctx.fillRect(this.x + 16, y + 28, 6, 6);
+          ctx.fillRect(this.x + 36, y + 28, 6, 6);
+        }
+        return;
+      }
+      const x = this.x, y = this.y;
+      // 몸통 + 머리 (간단한 픽셀 T-Rex)
+      ctx.fillRect(x + 20, y, 24, 22);        // 머리
+      ctx.fillRect(x + 16, y + 20, 20, 20);   // 목/몸통
+      ctx.fillRect(x + 8, y + 24, 12, 16);    // 몸통 아래
+      ctx.fillRect(x + 40, y + 18, 8, 4);     // 입
+      // 눈
+      ctx.fillStyle = dark ? "#202020" : "#fff";
+      ctx.fillRect(x + 36, y + 5, 4, 4);
+      ctx.fillStyle = COL.fg;
+      // 꼬리
+      ctx.fillRect(x, y + 22, 10, 6);
+      // 팔
+      ctx.fillRect(x + 34, y + 28, 8, 4);
+      // 다리 (달리는 애니메이션)
+      if (this.onGround) {
+        if (this.legFrame) {
+          ctx.fillRect(x + 16, y + 40, 7, 7);
+          ctx.fillRect(x + 30, y + 38, 7, 5);
+        } else {
+          ctx.fillRect(x + 16, y + 38, 7, 5);
+          ctx.fillRect(x + 30, y + 40, 7, 7);
+        }
+      } else {
+        ctx.fillRect(x + 16, y + 40, 7, 6);
+        ctx.fillRect(x + 30, y + 40, 7, 6);
+      }
+    }
+  };
+
+  // ---- 장애물 (선인장) ----
+  function makeCactus() {
+    const big = Math.random() < 0.4;
+    const cluster = Math.random() < 0.35 ? (Math.random() < 0.5 ? 2 : 3) : 1;
+    const unitW = big ? 20 : 15;
+    const h = big ? 50 : 35;
+    const w = unitW * cluster + (cluster - 1) * 4;
+    return { x: W + 10, y: GROUND_Y - h, w, h, unitW, cluster, big };
+  }
+
+  function drawCactus(o) {
+    ctx.fillStyle = COL.fg;
+    for (let i = 0; i < o.cluster; i++) {
+      const bx = o.x + i * (o.unitW + 4);
+      // 줄기
+      ctx.fillRect(bx + o.unitW / 2 - 3, o.y, 6, o.h);
+      // 팔
+      ctx.fillRect(bx, o.y + o.h * 0.35, 4, o.h * 0.3);
+      ctx.fillRect(bx + o.unitW - 4, o.y + o.h * 0.2, 4, o.h * 0.3);
+      ctx.fillRect(bx, o.y + o.h * 0.35, o.unitW / 2, 4);
+      ctx.fillRect(bx + o.unitW / 2, o.y + o.h * 0.2, o.unitW / 2, 4);
+    }
+  }
+
+  // ---- 구름 ----
+  function makeCloud() {
+    return { x: W + 20, y: 30 + Math.random() * 80, w: 46 };
+  }
+  function drawCloud(c) {
+    ctx.fillStyle = COL.dim;
+    ctx.fillRect(c.x + 8, c.y + 6, 30, 8);
+    ctx.fillRect(c.x + 4, c.y + 10, 38, 6);
+    ctx.fillRect(c.x + 14, c.y, 16, 8);
+  }
+
+  // ---- 지면 ----
+  let groundX = 0;
+  function drawGround() {
+    ctx.strokeStyle = COL.ground;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, GROUND_Y + 1);
+    ctx.lineTo(W, GROUND_Y + 1);
+    ctx.stroke();
+    // 자갈 점들
+    ctx.fillStyle = COL.ground;
+    for (let i = 0; i < W / 30; i++) {
+      const gx = ((i * 33 - groundX) % W + W) % W;
+      ctx.fillRect(gx, GROUND_Y + 8, 4, 2);
+      ctx.fillRect((gx + 15) % W, GROUND_Y + 14, 3, 2);
+    }
+  }
+
+  // ---- AABB 충돌 ----
+  function hit(a, b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x &&
+           a.y < b.y + b.h && a.y + a.h > b.y;
+  }
+
+  // ---- 초기화 ----
+  function reset() {
+    baseSpeed = 6;
+    speed = baseSpeed;
+    score = 0;
+    spawnTimer = 0;
+    frame = 0;
+    obstacles = [];
+    clouds = [makeCloud()];
+    dino.reset();
+  }
+
+  function start() {
+    reset();
+    state = STATE.RUN;
+  }
+
+  function gameOver() {
+    state = STATE.OVER;
+    const s = Math.floor(score);
+    if (s > best) {
+      best = s;
+      localStorage.setItem("dino_best", String(best));
+    }
+  }
+
+  // ---- 점수 텍스트 ----
+  function drawScore() {
+    ctx.fillStyle = COL.fg;
+    ctx.font = "bold 18px 'Courier New', monospace";
+    ctx.textAlign = "right";
+    const s = String(Math.floor(score)).padStart(5, "0");
+    ctx.fillText("HI " + String(best).padStart(5, "0") + "   " + s, W - 20, 34);
+    ctx.textAlign = "left";
+  }
+
+  // ---- 메인 루프 ----
+  function loop() {
+    ctx.clearRect(0, 0, W, H);
+
+    // 구름 (항상 은은하게 흐름)
+    for (const c of clouds) { c.x -= 1; drawCloud(c); }
+    clouds = clouds.filter(c => c.x + c.w > 0);
+    if (clouds.length === 0 || (clouds[clouds.length - 1].x < W - 200 && Math.random() < 0.01)) {
+      clouds.push(makeCloud());
+    }
+
+    drawGround();
+
+    if (state === STATE.RUN) {
+      frame++;
+      groundX += speed;
+
+      // 난이도 상승
+      speed = baseSpeed + Math.floor(score / 100) * 0.5;
+      score += 0.15 * (speed / baseSpeed);
+
+      // 장애물 생성
+      spawnTimer -= speed;
+      if (spawnTimer <= 0) {
+        obstacles.push(makeCactus());
+        // 다음 생성까지 최소 간격 (속도 비례)
+        const gap = 300 + Math.random() * 250;
+        spawnTimer = gap;
+      }
+
+      // 장애물 이동 + 충돌
+      const hb = dino.hitbox;
+      for (const o of obstacles) {
+        o.x -= speed;
+        if (hit(hb, o)) { gameOver(); }
+      }
+      obstacles = obstacles.filter(o => o.x + o.w > 0);
+
+      dino.update();
+    }
+
+    for (const o of obstacles) drawCactus(o);
+    dino.draw();
+    drawScore();
+
+    if (state === STATE.WAIT) {
+      ctx.fillStyle = COL.fg;
+      ctx.font = "bold 22px 'Courier New', monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("PRESS SPACE TO START", W / 2, H / 2 - 10);
+      ctx.textAlign = "left";
+    }
+
+    if (state === STATE.OVER) {
+      ctx.fillStyle = COL.fg;
+      ctx.font = "bold 26px 'Courier New', monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("G A M E   O V E R", W / 2, H / 2 - 10);
+      ctx.font = "14px 'Courier New', monospace";
+      ctx.fillText("press any key / tap to restart", W / 2, H / 2 + 18);
+      ctx.textAlign = "left";
+    }
+
+    requestAnimationFrame(loop);
+  }
+
+  // ---- 입력 처리 ----
+  function onPress(jump) {
+    if (state === STATE.WAIT) { start(); return; }
+    if (state === STATE.OVER) { start(); return; }
+    if (state === STATE.RUN && jump) dino.jump();
+  }
+
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space" || e.code === "ArrowUp") {
+      e.preventDefault();
+      onPress(true);
+    } else if (e.code === "ArrowDown") {
+      e.preventDefault();
+      if (state === STATE.RUN) dino.ducking = true;
+      else onPress(false);
+    } else if (state === STATE.OVER || state === STATE.WAIT) {
+      onPress(false);
+    }
+  });
+  window.addEventListener("keyup", (e) => {
+    if (e.code === "ArrowDown") {
+      dino.ducking = false;
+    } else if (e.code === "Space" || e.code === "ArrowUp") {
+      if (state === STATE.RUN) dino.endJump();
+    }
+  });
+
+  // 터치 / 클릭
+  canvas.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    onPress(true);
+  });
+  canvas.addEventListener("pointerup", (e) => {
+    e.preventDefault();
+    if (state === STATE.RUN) dino.endJump();
+  });
+
+  // 시작
+  reset();
+  loop();
+})();
+</script>
+</body>
+</html>
